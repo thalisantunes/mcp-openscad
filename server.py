@@ -545,14 +545,17 @@ async def check_scad_syntax(scad_code: str) -> tuple:
             proc.kill()
             raise
         stderr = stderr_b.decode("utf-8", errors="replace").strip()
-        errors = [ln for ln in stderr.splitlines() if ln.startswith("ERROR:")]
+        diagnostics = parse_openscad_diagnostics(stderr)
+        errors = [d for d in diagnostics if d["severity"] == "error"]
         if errors:
-            return False, "Erros encontrados:\n" + "\n".join(errors)
+            rendered = "\n".join(_format_diagnostic(d) for d in errors)
+            return False, "Erros encontrados:\n" + rendered
         if proc.returncode != 0:
             return False, f"Erros encontrados: OpenSCAD terminou com código {proc.returncode}.\n{stderr}".rstrip()
-        warnings = [ln for ln in stderr.splitlines() if ln.startswith(("WARNING:", "ECHO:"))]
+        warnings = [d for d in diagnostics if d["severity"] in ("warning", "echo")]
         if warnings:
-            return True, "✅ Sintaxe válida (com avisos):\n" + "\n".join(warnings)
+            rendered = "\n".join(_format_diagnostic(d) for d in warnings)
+            return True, "✅ Sintaxe válida (com avisos):\n" + rendered
         return True, "✅ Sintaxe válida — nenhum problema encontrado."
     finally:
         if os.path.exists(scad_path):
@@ -560,6 +563,76 @@ async def check_scad_syntax(scad_code: str) -> tuple:
                 os.remove(scad_path)
             except Exception:
                 pass
+
+
+# ──────────────────────────────────────────────
+# Parsificação estruturada de diagnósticos do OpenSCAD
+# ──────────────────────────────────────────────
+
+# OpenSCAD escreve no stderr linhas soltas em texto. Os formatos conhecidos são:
+#   WARNING: <msg> in file <path>, line <n>
+#   ERROR: <msg> in file <path>, line <n>
+#   ECHO: <msg>
+#   Current top level object is ...
+# Alguns (ex.: "WARNING: Object may not be a valid 2-manifold...") não trazem
+# file/line, por isso o regex torna esses campos opcionais.
+_DIAG_RE = re.compile(
+    r'^\s*(?P<severity>WARNING|ERROR)\s*:\s*(?P<message>.*?)'
+    r'(?:\s+in file\s+(?P<file>.+?),\s*line\s+(?P<line>\d+))?'
+    r'\s*$',
+    re.IGNORECASE,
+)
+_ECHO_RE = re.compile(r'^\s*ECHO\s*:\s*(?P<message>.*?)\s*$', re.IGNORECASE)
+
+
+def parse_openscad_diagnostics(text: str) -> list[dict]:
+    """Converte o stderr solto do OpenSCAD em diagnósticos estruturados.
+
+    Cada item é um dict com as chaves:
+      - ``severity``: ``"warning"``, ``"error"`` ou ``"echo"``
+      - ``message``:  texto da mensagem sem o prefixo de severidade
+      - ``file``:     caminho reportado (ou ``None`` quando ausente)
+      - ``line``:     número da linha como ``int`` (ou ``None`` quando ausente)
+
+    Linhas que não casam nenhum formato conhecido são ignoradas (ex.: banners de
+    versão). A função nunca levanta exceção: sobre texto vazio devolve ``[]``.
+    """
+    diagnostics: list[dict] = []
+    for raw in (text or "").splitlines():
+        if not raw.strip():
+            continue
+        m = _DIAG_RE.match(raw)
+        if m:
+            line_str = m.group("line")
+            diagnostics.append({
+                "severity": m.group("severity").lower(),
+                "message": m.group("message").strip(),
+                "file": (m.group("file") or None),
+                "line": int(line_str) if line_str is not None else None,
+            })
+            continue
+        e = _ECHO_RE.match(raw)
+        if e:
+            diagnostics.append({
+                "severity": "echo",
+                "message": e.group("message").strip(),
+                "file": None,
+                "line": None,
+            })
+    return diagnostics
+
+
+def _format_diagnostic(d: dict) -> str:
+    """Renderiza um diagnóstico estruturado numa linha legível."""
+    loc = ""
+    if d.get("file") is not None or d.get("line") is not None:
+        f = d.get("file") or "<unknown>"
+        ln = d.get("line")
+        loc = f" ({f}:{ln})" if ln is not None else f" ({f})"
+    label = {"warning": "WARNING", "error": "ERROR", "echo": "ECHO"}.get(
+        d["severity"], d["severity"].upper()
+    )
+    return f"{label}: {d['message']}{loc}"
 
 
 # ──────────────────────────────────────────────
@@ -3484,7 +3557,8 @@ async def handle_list_tools() -> list:
             name="check_syntax",
             description=(
                 "Verifica a sintaxe de código OpenSCAD sem renderizar (rápido). "
-                "Retorna erros e warnings do compilador OpenSCAD."
+                "Retorna erros e warnings do compilador OpenSCAD, classificados e "
+                "com file/line quando o OpenSCAD os reporta."
             ),
             inputSchema={
                 "type": "object",

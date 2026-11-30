@@ -97,6 +97,76 @@ async def test_check_syntax_timeout():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# parse_openscad_diagnostics (issue #8 — structured OpenSCAD warnings)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_parse_diagnostics_warning_with_location():
+    text = "WARNING: Object may not be a valid 2-manifold and may need repair! in file /tmp/x.scad, line 3"
+    diags = server.parse_openscad_diagnostics(text)
+    assert len(diags) == 1
+    d = diags[0]
+    assert d["severity"] == "warning"
+    assert d["line"] == 3
+    assert d["file"] == "/tmp/x.scad"
+    assert "2-manifold" in d["message"]
+
+
+def test_parse_diagnostics_error_with_location():
+    text = "ERROR: Parser error in file /tmp/y.scad, line 12"
+    diags = server.parse_openscad_diagnostics(text)
+    assert len(diags) == 1
+    assert diags[0]["severity"] == "error"
+    assert diags[0]["line"] == 12
+    assert diags[0]["file"] == "/tmp/y.scad"
+
+
+def test_parse_diagnostics_warning_without_location():
+    text = "WARNING: Object may not be a valid 2-manifold and may need repair!"
+    diags = server.parse_openscad_diagnostics(text)
+    assert len(diags) == 1
+    assert diags[0]["severity"] == "warning"
+    assert diags[0]["file"] is None
+    assert diags[0]["line"] is None
+
+
+def test_parse_diagnostics_echo():
+    text = "ECHO: hello world"
+    diags = server.parse_openscad_diagnostics(text)
+    assert len(diags) == 1
+    assert diags[0]["severity"] == "echo"
+    assert diags[0]["message"] == "hello world"
+
+
+def test_parse_diagnostics_mixed_and_noise():
+    text = (
+        "OpenSCAD version 2021.01\n"
+        "WARNING: ignoring unknown module 'foo' in file a.scad, line 1\n"
+        "ECHO: 42\n"
+        "ERROR: Illegal value in file a.scad, line 9\n"
+        "Current top level object is root."
+    )
+    diags = server.parse_openscad_diagnostics(text)
+    severities = [d["severity"] for d in diags]
+    assert severities == ["warning", "echo", "error"]
+    assert diags[2]["line"] == 9
+
+
+def test_parse_diagnostics_empty():
+    assert server.parse_openscad_diagnostics("") == []
+    assert server.parse_openscad_diagnostics("   \n  \n") == []
+
+
+def test_format_diagnostic_with_location():
+    d = {"severity": "error", "message": "boom", "file": "a.scad", "line": 7}
+    assert server._format_diagnostic(d) == "ERROR: boom (a.scad:7)"
+
+
+def test_format_diagnostic_without_location():
+    d = {"severity": "warning", "message": "meh", "file": None, "line": None}
+    assert server._format_diagnostic(d) == "WARNING: meh"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # validate_config (laser_part)
 # ─────────────────────────────────────────────────────────────────────────────
 
