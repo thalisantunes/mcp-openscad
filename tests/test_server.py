@@ -36,23 +36,43 @@ async def test_run_openscad_error():
         await server.run_openscad("invalid_syntax_xyz();", "stl")
 
 
-@pytest.mark.asyncio
-async def test_run_openscad_timeout():
-    """Guard: timeout de 60s deve levantar RuntimeError."""
-    async def slow_communicate():
-        await asyncio.sleep(100)
+def _processo_travado():
+    """Processo que estoura o prazo sem esperar o relógio: o wait_for simulado levanta TimeoutError na hora.
+
+    `eventos` guarda kill e a colheita (communicate depois do kill); `prazos`, os timeouts pedidos.
+    """
+    eventos, prazos = [], []
+
+    async def communicate():
+        eventos.append("communicate")
         return b"", b""
 
     mock_proc = MagicMock()
-    mock_proc.communicate = slow_communicate
-    mock_proc.kill = MagicMock()
+    mock_proc.communicate = communicate
+    mock_proc.kill = MagicMock(side_effect=lambda: eventos.append("kill"))
 
     async def mock_create_subprocess(*args, **kwargs):
         return mock_proc
 
-    with patch('asyncio.create_subprocess_exec', side_effect=mock_create_subprocess):
+    async def fake_wait_for(coro, timeout):
+        prazos.append(timeout)
+        coro.close()
+        raise asyncio.TimeoutError()
+
+    return mock_create_subprocess, fake_wait_for, eventos, prazos
+
+
+@pytest.mark.asyncio
+async def test_run_openscad_timeout():
+    """Guard: timeout de 60s deve levantar RuntimeError."""
+    mock_create_subprocess, fake_wait_for, eventos, prazos = _processo_travado()
+
+    with patch('asyncio.create_subprocess_exec', side_effect=mock_create_subprocess), \
+         patch('asyncio.wait_for', side_effect=fake_wait_for):
         with pytest.raises(RuntimeError, match="timed out after 60 seconds"):
             await server.run_openscad("cube();", "stl")
+    assert prazos == [60]
+    assert eventos == ["kill", "communicate"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -78,22 +98,16 @@ async def test_check_syntax_invalid():
 @pytest.mark.asyncio
 async def test_check_syntax_timeout():
     """Guard: timeout de 15s deve retornar (False, msg_timeout)."""
-    async def slow_communicate():
-        await asyncio.sleep(100)
-        return b"", b""
+    mock_create_subprocess, fake_wait_for, eventos, prazos = _processo_travado()
 
-    mock_proc = MagicMock()
-    mock_proc.communicate = slow_communicate
-    mock_proc.kill = MagicMock()
-
-    async def mock_create_subprocess(*args, **kwargs):
-        return mock_proc
-
-    with patch('asyncio.create_subprocess_exec', side_effect=mock_create_subprocess):
+    with patch('asyncio.create_subprocess_exec', side_effect=mock_create_subprocess), \
+         patch('asyncio.wait_for', side_effect=fake_wait_for):
         is_valid, msg = await server.check_scad_syntax("cube([1,1,1]);")
     assert not is_valid
     assert "Timeout" in msg or "timeout" in msg.lower()
     assert "timeout" in msg.lower()
+    assert prazos == [15]
+    assert eventos == ["kill", "communicate"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
