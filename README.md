@@ -23,7 +23,7 @@ A coluna **Obrigatórios** lista o que o schema da ferramenta exige; o resto tem
 | `render_to_png` | `scad_code` | Preview PNG de qualquer código SCAD (aceita `camera`, `size`, `variables`) |
 | `export_stl` | `scad_code`, `output_path` | Exporta STL para impressão 3D |
 | `export_3mf` | `scad_code`, `output_path` | Exporta 3MF (formato moderno de impressão 3D) |
-| `export_dxf` | `scad_code`, `output_path` | Exporta DXF para laser / CNC (o SCAD precisa ser 2D) |
+| `export_dxf` | `scad_code`, `output_path` | Exporta DXF para laser / CNC com [camadas opcionais](#exportar-dxf-por-operação) (SCAD 2D) |
 | `export_svg` | `scad_code`, `output_path` | Exporta SVG para laser / gravação (o SCAD precisa ser 2D) |
 | `export_obj` | `scad_code`, `output_path` | Exporta OBJ para Blender / Godot — **só no OpenSCAD nightly** |
 | `check_syntax` | `scad_code` | Valida sintaxe SCAD sem gerar geometria (rápido) |
@@ -373,6 +373,38 @@ correspondente na mesma altura de encaixe — ver a skill
 ```
 `translate`, `rotate` e `distance` valem juntos: se faltar um, a câmera é ignorada e o OpenSCAD centraliza
 o modelo sozinho. `projection` é `perspective` (padrão) ou `ortho`.
+
+### Exportar DXF por operação
+
+Sem `layers`, `export_dxf` continua entregando o DXF original do OpenSCAD.
+Para separar operações, passe um ou dois programas 2D em `layers`. Exemplo de uma placa com furo, detalhe e marca de alinhamento:
+
+```json
+{
+  "tool": "export_dxf",
+  "scad_code": "difference() { square([w, 30]); translate([5,15]) circle(r=2, $fn=32); }",
+  "variables": {"w": 60},
+  "layers": {
+    "engrave": "translate([12,10]) square([20,8]);",
+    "mark": "translate([w-5,15]) circle(r=1, $fn=16);"
+  },
+  "output_path": "/tmp/placa.dxf"
+}
+```
+
+| Geometria 2D | Camada | Cor ACI |
+| --- | --- | --- |
+| `scad_code`, incluindo os furos | `CUT` | 1 (vermelho) |
+| `layers.engrave`, desenho ou texto | `ENGRAVE` | 5 (azul) |
+| `layers.mark`, referências de alinhamento | `MARK` | 3 (verde) |
+
+Cada programa usa a mesma origem e recebe os mesmos valores de `variables`.
+Repita as definições de módulos que usar em mais de uma camada.
+Separe a decoração antes de unir ou subtrair as formas. O exportador não tenta adivinhar a função de cada contorno.
+
+O arquivo em camadas é um DXF ASCII R12 com segmentos `LINE`, sem escala adicional.
+Os contornos representam caminhos vetoriais, sem preenchimento. Confira a escala e associe cada camada à operação correta no software da máquina.
+O limite `timeout_s` vale para o conjunto de renderizações. Se uma camada falhar, o servidor não entrega um DXF parcial.
 
 ### Exportar OBJ (Blender, Godot)
 ```json

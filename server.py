@@ -510,6 +510,72 @@ async def run_openscad(
                 pass
 
 
+# ── DXF por operação de laser ──────────────────────────────────
+_DXF_COLORS = {"CUT": 1, "ENGRAVE": 5, "MARK": 3}
+
+
+def _dxf_segments(text: str):
+    """Lê apenas a geometria 2D emitida pelo OpenSCAD, sem interpretar DXF do usuário."""
+    lines = iter(text.splitlines())
+    tags = ((int(k), v.strip()) for k, v in zip(lines, lines, strict=True))
+    for tag in tags:
+        if tag == (2, "ENTITIES"):
+            break
+    kind, attrs = None, []
+    for code, value in tags:
+        if code != 0:
+            attrs.append((code, value))
+            continue
+        fields = dict(attrs)
+        if kind == "LINE":
+            yield tuple(float(fields[k]) for k in (10, 20, 11, 21))
+        elif kind == "LWPOLYLINE":
+            # Versões recentes exportam polígonos. Não aproximar arcos por cordas.
+            xs = [float(v) for k, v in attrs if k == 10]
+            ys = [float(v) for k, v in attrs if k == 20]
+            points = list(zip(xs, ys, strict=True))
+            if len(points) < 2 or len(points) != int(fields[90]) or 42 in fields:
+                raise ValueError("Invalid or curved DXF polyline.")
+            if int(fields.get(70, 0)) & 1:
+                points.append(points[0])
+            for a, b in zip(points, points[1:]):
+                yield (*a, *b)
+        elif kind is not None:
+            raise ValueError(f"Unsupported OpenSCAD DXF entity: {kind}")
+        if value == "ENDSEC":
+            return
+        kind, attrs = value, []
+    raise ValueError("Missing or incomplete DXF ENTITIES section.")
+
+
+async def _render_dxf_layers(out, sources: dict, extra_args: list, timeout_s: float) -> None:
+    """Renderiza as operações separadamente para que a união 2D não apague os detalhes."""
+    # DXF R12 com uma tabela de camadas e entidades LINE com cor por camada.
+    out.write("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n")
+    out.write("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n")
+    out.write(f"{len(sources) + 1}\n")
+    for name in ["0", *sources]:
+        color = 7 if name == "0" else _DXF_COLORS[name]
+        out.write(f"0\nLAYER\n2\n{name}\n70\n0\n62\n{color}\n6\nCONTINUOUS\n")
+    out.write("0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+    for name, code in sources.items():
+        path, _ = await run_openscad(code, "dxf", extra_args, timeout_s=timeout_s)
+        try:
+            with open(path, encoding="utf-8") as source:
+                segments = _dxf_segments(source.read())
+            count = 0
+            for x, y, u, v in segments:
+                if not all(math.isfinite(n) for n in (x, y, u, v)):
+                    raise ValueError(f"Invalid coordinates in {name}.")
+                out.write(f"0\nLINE\n8\n{name}\n10\n{x}\n20\n{y}\n11\n{u}\n21\n{v}\n")
+                count += 1
+            if not count:
+                raise ValueError(f"Empty DXF layer: {name}")
+        finally:
+            os.remove(path)
+    out.write("0\nENDSEC\n0\nEOF\n")
+
+
 # ──────────────────────────────────────────────
 # check_syntax: valida sintaxe sem renderizar
 # ──────────────────────────────────────────────
@@ -3434,6 +3500,14 @@ async def handle_list_tools() -> list:
                     "variables": {"type": "object"},
                     "scad_code": {"type": "string"},
                     "output_path": {"type": "string"},
+                    "layers": {
+                        "type": "object", "minProperties": 1, "additionalProperties": False,
+                        "description": "Optional additional 2D programs. scad_code becomes CUT. All programs share variables, origin and timeout.",
+                        "properties": {
+                            "engrave": {"type": "string", "minLength": 1, "description": "Decoration on ENGRAVE (blue)."},
+                            "mark": {"type": "string", "minLength": 1, "description": "Registration marks on MARK (green)."},
+                        },
+                    },
                     "timeout_s": {
                         "type": "number",
                         "description": "Render timeout in seconds (default 60, max 900)"
@@ -4212,9 +4286,29 @@ async def handle_call_tool(
                     f"output_path must have the .{ext} extension for {name} "
                     f"(got '{os.path.basename(output_path)}')."
                 )
+            sources = None
+            if ext == "dxf" and "layers" in arguments:
+                layers = arguments["layers"]
+                if not isinstance(layers, dict) or not layers or layers.keys() - {"engrave", "mark"}:
+                    raise ValueError("layers must specify engrave and/or mark.")
+                sources = {"CUT": scad_code}
+                for key, code in layers.items():
+                    if not isinstance(code, str) or not code.strip():
+                        raise ValueError(f"Expected non-empty 2D OpenSCAD code for {key}.")
+                    verify_safety_guidelines(code)
+                    sources[key.upper()] = code
             out_path = None
             try:
-                out_path, _ = await run_openscad(scad_code, ext, extra_args, timeout_s=timeout_s)
+                if sources:
+                    timeout = _clamp_timeout(timeout_s)
+                    try:
+                        with tempfile.NamedTemporaryFile(suffix=".dxf", mode="w", encoding="ascii", delete=False) as out:
+                            out_path = out.name
+                            await asyncio.wait_for(_render_dxf_layers(out, sources, extra_args, timeout), timeout)
+                    except asyncio.TimeoutError:
+                        raise RuntimeError(f"OpenSCAD Error: Execution timed out after {timeout:g} seconds.") from None
+                else:
+                    out_path, _ = await run_openscad(scad_code, ext, extra_args, timeout_s=timeout_s)
                 shutil.move(out_path, output_path)
                 return [types.TextContent(type="text", text=f"Exported successfully to {output_path}")]
             except Exception as e:

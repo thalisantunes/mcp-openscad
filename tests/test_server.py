@@ -673,6 +673,81 @@ async def test_handle_call_tool_export_dxf(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_dxf_layers_keep_coordinates_and_holes(tmp_path):
+    """Contornos internos continuam sendo cortes. Só as camadas explícitas mudam de operação."""
+    tool = next(t for t in await server.handle_list_tools() if t.name == "export_dxf")
+    assert set(tool.inputSchema["properties"]["layers"]["properties"]) == {"engrave", "mark"}
+    output = tmp_path / "laser.dxf"
+    result = await server.handle_call_tool("export_dxf", {
+        "scad_code": "difference() { square([40,20]); translate([3,4]) square(2); }",
+        "layers": {
+            "engrave": "translate([x,5]) square([8,4]);",
+            "mark": "translate([x+12,6]) square(1);",
+        },
+        "variables": {"x": 11},
+        "output_path": str(output),
+    })
+    assert "Exported" in result[0].text
+    lines = iter(output.read_text(encoding="ascii").splitlines())
+    tags = [(int(code), value.strip()) for code, value in zip(lines, lines, strict=True)]
+    assert tags[-1] == (0, "EOF")
+    layers, segments = {}, {}
+    for i, tag in enumerate(tags):
+        if tag == (0, "LAYER"):
+            attrs = dict(tags[i+1:i+5])
+            layers[attrs[2]] = int(attrs[62])
+        if tag == (0, "LINE"):
+            attrs = dict(tags[i+1:i+6])
+            segments.setdefault(attrs[8], []).append(
+                tuple(float(attrs[k]) for k in (10, 20, 11, 21))
+            )
+    assert layers == {"0": 7, "CUT": 1, "ENGRAVE": 5, "MARK": 3}
+
+    def corners(layer):
+        return {(x, y) for x, y, _, _ in segments[layer]}
+
+    assert {name: len(edges) for name, edges in segments.items()} == {"CUT": 8, "ENGRAVE": 4, "MARK": 4}
+    assert corners("CUT") == {(0, 0), (40, 0), (40, 20), (0, 20), (3, 4), (5, 4), (5, 6), (3, 6)}
+    assert corners("ENGRAVE") == {(11, 5), (19, 5), (19, 9), (11, 9)}
+    assert corners("MARK") == {(23, 6), (24, 6), (24, 7), (23, 7)}
+
+
+@pytest.mark.parametrize("layers", [
+    {}, [], {"cut": "square(1);"}, {"engrave": " "}, {"mark": 4}, {"mark": 'import("x.dxf");'},
+])
+@pytest.mark.asyncio
+async def test_dxf_layers_validate_before_render(tmp_path, layers):
+    with patch.object(server, "run_openscad", new_callable=AsyncMock) as run:
+        with pytest.raises(ValueError):
+            await server.handle_call_tool("export_dxf", {
+                "scad_code": "square(1);", "layers": layers, "output_path": str(tmp_path / "part.dxf"),
+            })
+        run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dxf_layers_preserve_destination_on_failed_render(tmp_path):
+    output = tmp_path / "laser.dxf"
+    output.write_bytes(b"previous")
+    result = await server.handle_call_tool("export_dxf", {
+        "scad_code": "square(8);", "layers": {"mark": "cube(1);"}, "output_path": str(output),
+    })
+    assert "OpenSCAD Error" in result[0].text
+    assert output.read_bytes() == b"previous"
+
+
+def test_dxf_layers_expand_closed_polylines():
+    # Versões recentes do OpenSCAD escrevem um LWPOLYLINE por contorno.
+    data = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n100\nAcDbEntity\n8\n0\n100\nAcDbPolyline\n"
+    data += "90\n3\n70\n1\n10\n0\n20\n0\n10\n5\n20\n0\n10\n3\n20\n2\n0\nENDSEC\n0\nEOF\n"
+    assert list(server._dxf_segments(data)) == [(0, 0, 5, 0), (5, 0, 3, 2), (3, 2, 0, 0)]
+    for invalid in (data.replace("LWPOLYLINE", "ARC"), data.replace("90\n3", "90\n4"),
+                    data.split("ENDSEC")[0], data.replace("70\n1", "70\n1\n42\n1")):
+        with pytest.raises(ValueError):
+            list(server._dxf_segments(invalid))
+
+
+@pytest.mark.asyncio
 async def test_handle_call_tool_export_3mf(tmp_path):
     out_path = str(tmp_path / "out.3mf")
     result = await server.handle_call_tool("export_3mf", {
